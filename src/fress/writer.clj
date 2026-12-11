@@ -82,329 +82,133 @@
   (beginClosedList [this])
   (endList [this]))
 
-(declare write-object! write-object-cached! write-list! writeMap writeSet
-         writeInst writeUUID write-bigint write-named-code!)
+(declare write-byte! write-bytes! write-int48! write-int64! write-double! write-float!
+         priority-cache! struct-cache! internalWriteInt internalWriteFooter
+         defaultWriteString should-skip-cache? do-write! write-via-lookup!
+         write-object! write-object-cached! write-list! write-tag!
+         writeMap writeSet writeInst writeUUID write-bigint write-named-code!)
 
-(defn- write-byte! [wtr b]
-  (if-let [bos (.-fast-bos wtr)]
-    (buf/bos-write-byte! bos b)
-    (rawOut/write-byte! (.-raw-out wtr) b)))
+(defprotocol IWriterFast
+  (writeKeyword- [this kw]))
 
-(defn- write-bytes! [wtr ^bytes bs off len]
-  (if-let [bos (.-fast-bos wtr)]
-    (buf/bos-write-bytes! bos bs off len)
-    (rawOut/write-bytes! (.-raw-out wtr) bs off len)))
+(deftype KwWriteCache [^objects kws ^ints codes])
 
-(defn- write-int16! [wtr i]
-  (if-let [bos (.-fast-bos wtr)]
-    (buf/bos-write-2! bos
-                      (bit-and (bit-shift-right i 8) 0xFF)
-                      (bit-and i 0xFF))
-    (rawOut/write-int16! (.-raw-out wtr) i)))
-
-(defn- write-int24! [wtr i]
-  (if-let [bos (.-fast-bos wtr)]
-    (buf/bos-write-3! bos
-                      (bit-and (bit-shift-right i 16) 0xFF)
-                      (bit-and (bit-shift-right i 8) 0xFF)
-                      (bit-and i 0xFF))
-    (rawOut/write-int24! (.-raw-out wtr) i)))
-
-(defn- write-int32! [wtr i]
-  (if-let [bos (.-fast-bos wtr)]
-    (buf/bos-write-4! bos
-                      (bit-and (bit-shift-right i 24) 0xFF)
-                      (bit-and (bit-shift-right i 16) 0xFF)
-                      (bit-and (bit-shift-right i 8) 0xFF)
-                      (bit-and i 0xFF))
-    (rawOut/write-int32! (.-raw-out wtr) i)))
-
-(defn- write-int40! [wtr i]
-  (if-let [bos (.-fast-bos wtr)]
-    (buf/bos-write-5! bos
-                      (bit-and (bit-shift-right i 32) 0xFF)
-                      (bit-and (bit-shift-right i 24) 0xFF)
-                      (bit-and (bit-shift-right i 16) 0xFF)
-                      (bit-and (bit-shift-right i 8) 0xFF)
-                      (bit-and i 0xFF))
-    (rawOut/write-int40! (.-raw-out wtr) i)))
-
-(defn- write-int48! [wtr i]
-  (if-let [bos (.-fast-bos wtr)]
-    (buf/bos-write-6! bos
-                      (bit-and (bit-shift-right i 40) 0xFF)
-                      (bit-and (bit-shift-right i 32) 0xFF)
-                      (bit-and (bit-shift-right i 24) 0xFF)
-                      (bit-and (bit-shift-right i 16) 0xFF)
-                      (bit-and (bit-shift-right i 8) 0xFF)
-                      (bit-and i 0xFF))
-    (rawOut/write-int48! (.-raw-out wtr) i)))
-
-(defn- write-int64! [wtr i]
-  (if-let [bos (.-fast-bos wtr)]
-    (buf/bos-write-8! bos
-                      (bit-and (bit-shift-right i 56) 0xFF)
-                      (bit-and (bit-shift-right i 48) 0xFF)
-                      (bit-and (bit-shift-right i 40) 0xFF)
-                      (bit-and (bit-shift-right i 32) 0xFF)
-                      (bit-and (bit-shift-right i 24) 0xFF)
-                      (bit-and (bit-shift-right i 16) 0xFF)
-                      (bit-and (bit-shift-right i 8) 0xFF)
-                      (bit-and i 0xFF))
-    (rawOut/write-int64! (.-raw-out wtr) i)))
-
-(defn- write-double! [wtr d]
-  (cond
-    (== d 0.0) (write-byte! wtr codes/DOUBLE_0)
-    (== d 1.0) (write-byte! wtr codes/DOUBLE_1)
-    :else (do
-            (write-byte! wtr codes/DOUBLE)
-            (write-int64! wtr (Double/doubleToRawLongBits (double d))))))
-
-(defn- write-float! [wtr f]
-  (write-byte! wtr codes/FLOAT)
-  (write-int32! wtr (Float/floatToRawIntBits (float f))))
-
-(defn- priority-cache! [wtr]
-  (or (.-priorityCache wtr)
-      (let [c (hop/hopmap 64)]
-        (set! (.-priorityCache wtr) c)
-        c)))
-
-(defn- struct-cache! [wtr]
-  (or (.-structCache wtr)
-      (let [c (hop/hopmap 16)]
-        (set! (.-structCache wtr) c)
-        c)))
-
-(defn internalWriteInt [wtr n]
-  (cond
-    (and (>= n -1) (<= n 63))
-    (write-byte! wtr n)
-
-    (and (>= n -4095) (<= n 4095))
-    (if-let [bos (.-fast-bos wtr)]
-      (buf/bos-write-2! bos (+ codes/INT_PACKED_2_ZERO (bit-shift-right n 8)) (bit-and n 0xFF))
-      (let [raw (.-raw-out wtr)]
-        (rawOut/write-byte! raw (+ codes/INT_PACKED_2_ZERO (bit-shift-right n 8)))
-        (rawOut/write-byte! raw n)))
-
-    (and (>= n -524287) (<= n 524287))
-    (if-let [bos (.-fast-bos wtr)]
-      (buf/bos-write-3! bos
-                        (+ codes/INT_PACKED_3_ZERO (bit-shift-right n 16))
-                        (bit-and (bit-shift-right n 8) 0xFF)
-                        (bit-and n 0xFF))
-      (let [raw (.-raw-out wtr)]
-        (rawOut/write-byte! raw (+ codes/INT_PACKED_3_ZERO (bit-shift-right n 16)))
-        (rawOut/write-int16! raw n)))
-
-    (and (>= n -33554431) (<= n 33554431))
-    (if-let [bos (.-fast-bos wtr)]
-      (buf/bos-write-4! bos
-                        (+ codes/INT_PACKED_4_ZERO (bit-shift-right n 24))
-                        (bit-and (bit-shift-right n 16) 0xFF)
-                        (bit-and (bit-shift-right n 8) 0xFF)
-                        (bit-and n 0xFF))
-      (let [raw (.-raw-out wtr)]
-        (rawOut/write-byte! raw (+ codes/INT_PACKED_4_ZERO (bit-shift-right n 24)))
-        (rawOut/write-int24! raw n)))
-
-    (and (>= n -8589934591) (<= n 8589934591))
-    (if-let [bos (.-fast-bos wtr)]
-      (buf/bos-write-5! bos
-                        (+ codes/INT_PACKED_5_ZERO (bit-shift-right n 32))
-                        (bit-and (bit-shift-right n 24) 0xFF)
-                        (bit-and (bit-shift-right n 16) 0xFF)
-                        (bit-and (bit-shift-right n 8) 0xFF)
-                        (bit-and n 0xFF))
-      (let [raw (.-raw-out wtr)]
-        (rawOut/write-byte! raw (+ codes/INT_PACKED_5_ZERO (bit-shift-right n 32)))
-        (rawOut/write-int32! raw n)))
-
-    (and (>= n -2199023255551) (<= n 2199023255551))
-    (if-let [bos (.-fast-bos wtr)]
-      (buf/bos-write-6! bos
-                        (+ codes/INT_PACKED_6_ZERO (bit-shift-right n 40))
-                        (bit-and (bit-shift-right n 32) 0xFF)
-                        (bit-and (bit-shift-right n 24) 0xFF)
-                        (bit-and (bit-shift-right n 16) 0xFF)
-                        (bit-and (bit-shift-right n 8) 0xFF)
-                        (bit-and n 0xFF))
-      (let [raw (.-raw-out wtr)]
-        (rawOut/write-byte! raw (+ codes/INT_PACKED_6_ZERO (bit-shift-right n 40)))
-        (rawOut/write-int40! raw n)))
-
-    (and (>= n -562949953421311) (<= n 562949953421311))
-    (do
-      (write-byte! wtr (+ codes/INT_PACKED_7_ZERO (bit-shift-right n 48)))
-      (write-int48! wtr n))
-
-    :else
-    (do
-      (write-byte! wtr codes/INT)
-      (write-int64! wtr n))))
-
-(defn internalWriteFooter [wrt length]
-  (let [raw-out (.-raw-out wrt)]
-    (rawOut/write-int32! raw-out codes/FOOTER_MAGIC)
-    (rawOut/write-int32! raw-out length)
-    (rawOut/write-int32! raw-out (rawOut/get-checksum raw-out))))
-
-(defn defaultWriteString
-  "Encode the whole string to UTF-8 up front (jolt's byte-array already does
-  this — no chunked-encode-into-a-scratch-buffer needed the way upstream's
-  JS side needs), then frame it in <=65535-byte pieces exactly like
-  writeBytes does for raw bytes — a final piece under 8 bytes packs into the
-  tag byte; a final piece at or over that uses STRING+count; any non-final
-  piece uses STRING_CHUNK+count."
-  [this s]
-  (let [bytes (byte-array (if (string? s) s (str s)))
-        total (alength bytes)]
-    (if (<= total ranges/BYTE_CHUNK_SIZE)
-      (do
-        (if (< total ranges/STRING_PACKED_LENGTH_END)
-          (write-byte! this (+ codes/STRING_PACKED_LENGTH_START total))
-          (do (write-byte! this codes/STRING) (internalWriteInt this total)))
-        (write-bytes! this bytes 0 total))
-      (loop [off 0]
-        (let [remaining (- total off)
-              chunk-len (min remaining ranges/BYTE_CHUNK_SIZE)
-              final? (== (+ off chunk-len) total)]
-          (cond
-            (and final? (< chunk-len ranges/STRING_PACKED_LENGTH_END))
-            (write-byte! this (+ codes/STRING_PACKED_LENGTH_START chunk-len))
-
-            final?
-            (do (write-byte! this codes/STRING) (internalWriteInt this chunk-len))
-
-            :else
-            (do (write-byte! this codes/STRING_CHUNK) (internalWriteInt this chunk-len)))
-          (write-bytes! this bytes off chunk-len)
-          (when-not final?
-            (recur (+ off chunk-len))))))))
-
-(defn- should-skip-cache? [o]
-  (or (nil? o)
-      (boolean? o)
-      (and (string? o) (zero? (count o)))
-      (and (number? o) (or (== 0.0 o) (== 1.0 o)))))
-
-(defn- do-write! [wtr _tag o handler cache?]
-  (if (or (not cache?) (should-skip-cache? o))
-    (handler wtr o)
-    (let [index (hop/old-index! (priority-cache! wtr) o)]
-      (if (== index -1)
-        (do
-          (write-byte! wtr codes/PUT_PRIORITY_CACHE)
-          (handler wtr o))
-        (if (< index ranges/PRIORITY_CACHE_PACKED_END)
-          (write-byte! wtr (+ codes/PRIORITY_CACHE_PACKED_START index))
-          (do
-            (write-byte! wtr codes/GET_PRIORITY_CACHE)
-            (internalWriteInt wtr index)))))))
-
-(defn- write-via-lookup! [wtr tag o cache?]
-  (if-let [handler ((.-lookup wtr) tag o)]
-    (do-write! wtr tag o handler cache?)
-    (throw (ex-info (str "no handler for tag :" (pr-str tag) ", type: " (pr-str (type o))) {}))))
-
-(defn- write-cached-string! [wtr s]
-  (cond
-    (nil? s) (write-byte! wtr codes/NULL)
-    (zero? (count s)) (defaultWriteString wtr s)
-    :else
-    (let [index (hop/old-index! (priority-cache! wtr) s)]
-      (if (== index -1)
-        (do
-          (write-byte! wtr codes/PUT_PRIORITY_CACHE)
-          (defaultWriteString wtr s))
-        (if (< index ranges/PRIORITY_CACHE_PACKED_END)
-          (write-byte! wtr (+ codes/PRIORITY_CACHE_PACKED_START index))
-          (do
-            (write-byte! wtr codes/GET_PRIORITY_CACHE)
-            (internalWriteInt wtr index)))))))
-
-(def ^:private array-map-class (class {}))
-(def ^:private hash-map-class (class (into {} (for [i (range 16)] [i i]))))
-(def ^:private vector-class (class []))
-(def ^:private hash-set-class (class #{}))
-(def ^:private bigint-class (class 18446744073709551615))
-
-(defn write-object!
-  "Direct non-protocol writeObject for FressianWriter."
-  [wtr o]
-  (if (.-fast-defaults? wtr)
-    (cond
-      (keyword? o) (write-named-code! wtr codes/KEY o)
-      (string? o) (defaultWriteString wtr o)
-      (int? o) (internalWriteInt wtr o)
-      (double? o) (write-double! wtr o)
-      (nil? o) (write-byte! wtr codes/NULL)
-      (boolean? o) (write-byte! wtr (if o codes/TRUE codes/FALSE))
-      (map? o) (if (record? o)
-                 (write-via-lookup! wtr nil o false)
-                 (writeMap wtr o))
-      (vector? o) (write-list! wtr o)
-      (instance? java.util.UUID o) (writeUUID wtr o)
-      (instance? java.util.Date o) (writeInst wtr o)
-      (set? o) (writeSet wtr o)
-      (symbol? o) (write-named-code! wtr codes/SYM o)
-      (integer? o) (write-bigint wtr o)
-      (instance? Float o) (write-float! wtr o)
-      :else (write-via-lookup! wtr nil o false))
-    (if (.-fast-concrete? wtr)
-      (cond
-        (keyword? o) (write-named-code! wtr codes/KEY o)
-        (string? o) (defaultWriteString wtr o)
-        (nil? o) (write-byte! wtr codes/NULL)
-        (boolean? o) (write-byte! wtr (if o codes/TRUE codes/FALSE))
-        (symbol? o) (write-named-code! wtr codes/SYM o)
-        (instance? java.util.UUID o) (writeUUID wtr o)
-        :else
-        (let [c (class o)]
-          (cond
-            (identical? c Long) (internalWriteInt wtr o)
-            (identical? c Double) (write-double! wtr o)
-            (or (identical? c array-map-class) (identical? c hash-map-class)) (writeMap wtr o)
-            (identical? c vector-class) (write-list! wtr o)
-            (identical? c hash-set-class) (writeSet wtr o)
-            (identical? c java.util.Date) (writeInst wtr o)
-            (identical? c bigint-class) (write-bigint wtr o)
-            (identical? c Float) (write-float! wtr o)
-            :else (write-via-lookup! wtr nil o false))))
-      (write-via-lookup! wtr nil o false)))
-  wtr)
-
-(defn write-object-cached!
-  [wtr o cache?]
-  (if (not cache?)
-    (write-object! wtr o)
-    (if (and (or (.-fast-defaults? wtr) (.-fast-concrete? wtr)) (string? o))
-      (do (write-cached-string! wtr o) wtr)
-      (do (write-via-lookup! wtr nil o true) wtr))))
-
-(defn write-list! [wtr lst]
-  (if (nil? lst)
-    (write-byte! wtr codes/NULL)
-    (let [length (count lst)]
-      (if (< length ranges/LIST_PACKED_LENGTH_END)
-        (write-byte! wtr (+ length codes/LIST_PACKED_LENGTH_START))
-        (do
-          (write-byte! wtr codes/LIST)
-          (internalWriteInt wtr length)))
-      (if (vector? lst)
-        (loop [i 0]
-          (when (< i length)
-            (write-object! wtr (nth lst i))
-            (recur (inc i))))
-        (doseq [item lst]
-          (write-object! wtr item)))))
-  wtr)
-
-(deftype FressianWriter [out raw-out fast-bos ^boolean fast-defaults? ^boolean fast-concrete?
+(deftype FressianWriter [raw-out fast-bos ^boolean fast-defaults? ^boolean fast-concrete?
                          ^:unsynchronized-mutable priorityCache
-                         ^:unsynchronized-mutable structCache lookup]
+                         ^:unsynchronized-mutable structCache
+                         ^:unsynchronized-mutable lastNs
+                         ^:unsynchronized-mutable ^long lastNsCode
+                         ^:unsynchronized-mutable kwCache
+                         lookup]
+  IWriterFast
+  (writeKeyword- [this kw]
+    (let [^KwWriteCache kc kwCache]
+      (if (and kc
+               (let [slot (bit-and (hash kw) 63)]
+                 (if (identical? (aget ^objects (.-kws kc) slot) kw)
+                   (let [^ints cs (.-codes kc)
+                         off (* slot 2)
+                         c1 (aget cs off)
+                         c2 (aget cs (inc off))]
+                     (if fast-bos
+                       (buf/fastWrite3 fast-bos codes/KEY c1 c2)
+                       (do
+                         (rawOut/write-byte! raw-out codes/KEY)
+                         (rawOut/write-byte! raw-out c1)
+                         (rawOut/write-byte! raw-out c2)))
+                     true)
+                   false)))
+        nil
+        (do
+          (if fast-bos
+            (buf/fastWriteByte fast-bos codes/KEY)
+            (rawOut/write-byte! raw-out codes/KEY))
+          (let [ns-s (namespace kw)
+                pc (or priorityCache
+                       (let [c (hop/hopmap 32)]
+                         (set! priorityCache c)
+                         c))
+                c1 (if (nil? ns-s)
+                     (do
+                       (if fast-bos
+                         (buf/fastWriteByte fast-bos codes/NULL)
+                         (rawOut/write-byte! raw-out codes/NULL))
+                       codes/NULL)
+                     (let [lns lastNs]
+                       (if (and lns (or (identical? ns-s lns) (.equals ^String lns ns-s)))
+                         (let [lc lastNsCode]
+                           (if fast-bos
+                             (buf/fastWriteByte fast-bos lc)
+                             (rawOut/write-byte! raw-out lc))
+                           lc)
+                         (if (zero? (.length ^String ns-s))
+                           (do (defaultWriteString this ns-s) -1)
+                           (let [idx (hop/old-index! pc ns-s)]
+                             (if (== idx -1)
+                               (do
+                                 (if fast-bos
+                                   (do (buf/fastWriteByte fast-bos codes/PUT_PRIORITY_CACHE)
+                                       (when-not (buf/fastWriteString fast-bos ns-s)
+                                         (defaultWriteString this ns-s)))
+                                   (do (rawOut/write-byte! raw-out codes/PUT_PRIORITY_CACHE)
+                                       (defaultWriteString this ns-s)))
+                                 (let [assigned (dec (.-count ^fress.impl.hopmap.InterleavedIndexHopMap pc))]
+                                   (if (< assigned ranges/PRIORITY_CACHE_PACKED_END)
+                                     (let [code (+ codes/PRIORITY_CACHE_PACKED_START assigned)]
+                                       (set! lastNs ns-s)
+                                       (set! lastNsCode code)
+                                       code)
+                                     -1)))
+                               (if (< idx ranges/PRIORITY_CACHE_PACKED_END)
+                                 (let [code (+ codes/PRIORITY_CACHE_PACKED_START idx)]
+                                   (if fast-bos
+                                     (buf/fastWriteByte fast-bos code)
+                                     (rawOut/write-byte! raw-out code))
+                                   (set! lastNs ns-s)
+                                   (set! lastNsCode code)
+                                   code)
+                                 (do
+                                   (if fast-bos
+                                     (buf/fastWriteByte fast-bos codes/GET_PRIORITY_CACHE)
+                                     (rawOut/write-byte! raw-out codes/GET_PRIORITY_CACHE))
+                                   (internalWriteInt this idx)
+                                   -1))))))))
+                nm-s (name kw)
+                c2 (if (zero? (.length ^String nm-s))
+                     (do (defaultWriteString this nm-s) -1)
+                     (let [idx (hop/old-index! pc nm-s)]
+                       (if (== idx -1)
+                         (do
+                           (if fast-bos
+                             (do (buf/fastWriteByte fast-bos codes/PUT_PRIORITY_CACHE)
+                                 (when-not (buf/fastWriteString fast-bos nm-s)
+                                   (defaultWriteString this nm-s)))
+                             (do (rawOut/write-byte! raw-out codes/PUT_PRIORITY_CACHE)
+                                 (defaultWriteString this nm-s)))
+                           -1)
+                         (if (< idx ranges/PRIORITY_CACHE_PACKED_END)
+                           (let [code (+ codes/PRIORITY_CACHE_PACKED_START idx)]
+                             (if fast-bos
+                               (buf/fastWriteByte fast-bos code)
+                               (rawOut/write-byte! raw-out code))
+                             code)
+                           (do
+                             (if fast-bos
+                               (buf/fastWriteByte fast-bos codes/GET_PRIORITY_CACHE)
+                               (rawOut/write-byte! raw-out codes/GET_PRIORITY_CACHE))
+                             (internalWriteInt this idx)
+                             -1)))))]
+            (when (and (>= c2 0) (>= c1 0))
+              (let [^KwWriteCache target (or kc
+                                             (let [nkc (KwWriteCache. (object-array 64) (int-array 128))]
+                                               (set! kwCache nkc)
+                                               nkc))
+                    slot (bit-and (hash kw) 63)
+                    off (* slot 2)]
+                (aset ^objects (.-kws target) slot kw)
+                (aset ^ints (.-codes target) off c1)
+                (aset ^ints (.-codes target) (inc off) c2))))))))
+
   IFressianWriter
   (writeCode [this code] (write-byte! this code))
 
@@ -473,7 +277,10 @@
     (when (and priorityCache (not (hop/isEmpty priorityCache)))
       (hop/_clear priorityCache))
     (when (and structCache (not (hop/isEmpty structCache)))
-      (hop/_clear structCache)))
+      (hop/_clear structCache))
+    (set! lastNs nil)
+    (set! lastNsCode -1)
+    (set! kwCache nil))
 
   (resetCaches [this]
     (write-byte! this codes/RESET_CACHES)
@@ -501,30 +308,311 @@
     this)
 
   (writeTag [this tag component-count]
-    (if-let [shortcut-code (get codes/tag->code tag)]
-      (write-byte! this shortcut-code)
-      (let [index (hop/old-index! (struct-cache! this) tag)]
-        (cond
-          (== index -1)
-          (do
-            (write-byte! this codes/STRUCTTYPE)
-            ;; cannot control how keys are written on JVM so leaving as default
-            (defaultWriteString this tag)
-            (internalWriteInt this component-count))
-
-          (< index ranges/STRUCT_CACHE_PACKED_END)
-          (write-byte! this (+ codes/STRUCT_CACHE_PACKED_START index))
-
-          :else
-          (do
-            (write-byte! this codes/STRUCT) ;<= when cache length exceeds packing
-            (internalWriteInt this index)))))
-    this)
+    (write-tag! this tag component-count))
 
   (writeFooter [this]
     (internalWriteFooter this (rawOut/bytes-written raw-out))
     (clearCaches this)
     this))
+
+(defn- write-byte! [^FressianWriter wtr b]
+  (if-let [bos (.-fast-bos wtr)]
+    (buf/fastWriteByte bos b)
+    (rawOut/write-byte! (.-raw-out wtr) b)))
+
+(defn- write-bytes! [^FressianWriter wtr ^bytes bs off len]
+  (if-let [bos (.-fast-bos wtr)]
+    (buf/fastWriteBytes bos bs off len)
+    (rawOut/write-bytes! (.-raw-out wtr) bs off len)))
+
+(defn- write-int48! [^FressianWriter wtr i]
+  (if-let [bos (.-fast-bos wtr)]
+    (buf/fastWriteI48 bos i)
+    (rawOut/write-int48! (.-raw-out wtr) i)))
+
+(defn- write-int64! [^FressianWriter wtr i]
+  (if-let [bos (.-fast-bos wtr)]
+    (buf/fastWriteI64 bos i)
+    (rawOut/write-int64! (.-raw-out wtr) i)))
+
+(defn- write-double! [^FressianWriter wtr d]
+  (if-let [bos (.-fast-bos wtr)]
+    (buf/fastWriteDouble bos d)
+    (cond
+      (== d 0.0) (rawOut/write-byte! (.-raw-out wtr) codes/DOUBLE_0)
+      (== d 1.0) (rawOut/write-byte! (.-raw-out wtr) codes/DOUBLE_1)
+      :else (let [raw (.-raw-out wtr)]
+              (rawOut/write-byte! raw codes/DOUBLE)
+              (rawOut/write-int64! raw (Double/doubleToRawLongBits (double d)))))))
+
+(defn- write-float! [^FressianWriter wtr f]
+  (let [bits (Float/floatToRawIntBits (float f))]
+    (if-let [bos (.-fast-bos wtr)]
+      (buf/fastWriteTagI32 bos codes/FLOAT bits)
+      (doto (.-raw-out wtr)
+        (rawOut/write-byte! codes/FLOAT)
+        (rawOut/write-int32! bits)))))
+
+(defn- priority-cache! [^FressianWriter wtr]
+  (or (.-priorityCache wtr)
+      (let [c (hop/hopmap 32)]
+        (set! (.-priorityCache wtr) c)
+        c)))
+
+(defn- struct-cache! [^FressianWriter wtr]
+  (or (.-structCache wtr)
+      (let [c (hop/hopmap 4)]
+        (set! (.-structCache wtr) c)
+        c)))
+
+(defn write-tag!
+  "Direct non-protocol writeTag for FressianWriter."
+  [^FressianWriter wtr tag component-count]
+  (if-let [shortcut-code (get codes/tag->code tag)]
+    (write-byte! wtr shortcut-code)
+    (let [index (hop/old-index! (struct-cache! wtr) tag)]
+      (cond
+        (== index -1)
+        (do
+          (write-byte! wtr codes/STRUCTTYPE)
+          ;; cannot control how keys are written on JVM so leaving as default
+          (defaultWriteString wtr tag)
+          (internalWriteInt wtr component-count))
+
+        (< index ranges/STRUCT_CACHE_PACKED_END)
+        (write-byte! wtr (+ codes/STRUCT_CACHE_PACKED_START index))
+
+        :else
+        (do
+          (write-byte! wtr codes/STRUCT) ;<= when cache length exceeds packing
+          (internalWriteInt wtr index)))))
+  wtr)
+
+(defn internalWriteInt [wtr n]
+  (cond
+    (and (>= n -1) (<= n 63))
+    (write-byte! wtr n)
+
+    (and (>= n -4095) (<= n 4095))
+    (let [lo (bit-and n 0xFF)
+          tag (+ codes/INT_PACKED_2_ZERO (quot (- n lo) 256))]
+      (if-let [bos (.-fast-bos wtr)]
+        (buf/fastWrite2 bos tag lo)
+        (let [raw (.-raw-out wtr)]
+          (rawOut/write-byte! raw tag)
+          (rawOut/write-byte! raw lo))))
+
+    (and (>= n -524287) (<= n 524287))
+    (let [lo (bit-and n 0xFFFF)
+          tag (+ codes/INT_PACKED_3_ZERO (quot (- n lo) 65536))]
+      (if-let [bos (.-fast-bos wtr)]
+        (buf/fastWriteTagI16 bos tag lo)
+        (let [raw (.-raw-out wtr)]
+          (rawOut/write-byte! raw tag)
+          (rawOut/write-int16! raw lo))))
+
+    (and (>= n -33554431) (<= n 33554431))
+    (let [lo (bit-and n 0xFFFFFF)
+          tag (+ codes/INT_PACKED_4_ZERO (quot (- n lo) 16777216))]
+      (if-let [bos (.-fast-bos wtr)]
+        (buf/fastWriteTagI24 bos tag lo)
+        (let [raw (.-raw-out wtr)]
+          (rawOut/write-byte! raw tag)
+          (rawOut/write-int24! raw lo))))
+
+    (and (>= n -8589934591) (<= n 8589934591))
+    (let [lo (bit-and n 0xFFFFFFFF)
+          tag (+ codes/INT_PACKED_5_ZERO (quot (- n lo) 4294967296))]
+      (if-let [bos (.-fast-bos wtr)]
+        (buf/fastWriteTagI32 bos tag lo)
+        (let [raw (.-raw-out wtr)]
+          (rawOut/write-byte! raw tag)
+          (rawOut/write-int32! raw lo))))
+
+    (and (>= n -2199023255551) (<= n 2199023255551))
+    (let [lo (bit-and n 0xFFFFFFFFFF)
+          tag (+ codes/INT_PACKED_6_ZERO (quot (- n lo) 1099511627776))]
+      (if-let [bos (.-fast-bos wtr)]
+        (buf/fastWriteTagI40 bos tag lo)
+        (let [raw (.-raw-out wtr)]
+          (rawOut/write-byte! raw tag)
+          (rawOut/write-int40! raw lo))))
+
+    (and (>= n -562949953421311) (<= n 562949953421311))
+    (let [lo (bit-and n 0xFFFFFFFFFFFF)
+          tag (+ codes/INT_PACKED_7_ZERO (quot (- n lo) 281474976710656))]
+      (if-let [bos (.-fast-bos wtr)]
+        (buf/fastWriteTagI48 bos tag lo)
+        (do
+          (write-byte! wtr tag)
+          (write-int48! wtr lo))))
+
+    :else
+    (if-let [bos (.-fast-bos wtr)]
+      (buf/fastWriteTagI64 bos codes/INT n)
+      (do
+        (write-byte! wtr codes/INT)
+        (write-int64! wtr n)))))
+
+(defn internalWriteFooter [wrt length]
+  (let [raw-out (.-raw-out wrt)]
+    (rawOut/write-int32! raw-out codes/FOOTER_MAGIC)
+    (rawOut/write-int32! raw-out length)
+    (rawOut/write-int32! raw-out (rawOut/get-checksum raw-out))))
+
+(defn defaultWriteString
+  "Encode the whole string to UTF-8 up front (jolt's byte-array already does
+  this — no chunked-encode-into-a-scratch-buffer needed the way upstream's
+  JS side needs), then frame it in <=65535-byte pieces exactly like
+  writeBytes does for raw bytes — a final piece under 8 bytes packs into the
+  tag byte; a final piece at or over that uses STRING+count; any non-final
+  piece uses STRING_CHUNK+count."
+  [this s]
+  (let [st (if (string? s) s (str s))
+        bos (.-fast-bos this)]
+    (when-not (and bos (buf/fastWriteString bos st))
+      (let [bytes (byte-array st)
+            total (alength bytes)]
+        (if (<= total ranges/BYTE_CHUNK_SIZE)
+          (do
+            (if (< total ranges/STRING_PACKED_LENGTH_END)
+              (write-byte! this (+ codes/STRING_PACKED_LENGTH_START total))
+              (do (write-byte! this codes/STRING) (internalWriteInt this total)))
+            (write-bytes! this bytes 0 total))
+          (loop [off 0]
+            (let [remaining (- total off)
+                  chunk-len (min remaining ranges/BYTE_CHUNK_SIZE)
+                  final? (== (+ off chunk-len) total)]
+              (cond
+                (and final? (< chunk-len ranges/STRING_PACKED_LENGTH_END))
+                (write-byte! this (+ codes/STRING_PACKED_LENGTH_START chunk-len))
+
+                final?
+                (do (write-byte! this codes/STRING) (internalWriteInt this chunk-len))
+
+                :else
+                (do (write-byte! this codes/STRING_CHUNK) (internalWriteInt this chunk-len)))
+              (write-bytes! this bytes off chunk-len)
+              (when-not final?
+                (recur (+ off chunk-len))))))))))
+
+(defn- should-skip-cache? [o]
+  (or (nil? o)
+      (boolean? o)
+      (and (string? o) (zero? (count o)))
+      (and (number? o) (or (== 0.0 o) (== 1.0 o)))))
+
+(defn- do-write! [wtr _tag o handler cache?]
+  (if (or (not cache?) (should-skip-cache? o))
+    (handler wtr o)
+    (let [index (hop/old-index! (priority-cache! wtr) o)]
+      (if (== index -1)
+        (do
+          (write-byte! wtr codes/PUT_PRIORITY_CACHE)
+          (handler wtr o))
+        (if (< index ranges/PRIORITY_CACHE_PACKED_END)
+          (write-byte! wtr (+ codes/PRIORITY_CACHE_PACKED_START index))
+          (do
+            (write-byte! wtr codes/GET_PRIORITY_CACHE)
+            (internalWriteInt wtr index)))))))
+
+(defn- write-via-lookup! [wtr tag o cache?]
+  (if-let [handler ((.-lookup wtr) tag o)]
+    (do-write! wtr tag o handler cache?)
+    (throw (ex-info (str "no handler for tag :" (pr-str tag) ", type: " (pr-str (type o))) {}))))
+
+(defn- write-cached-string! [wtr s]
+  (cond
+    (nil? s) (write-byte! wtr codes/NULL)
+    (zero? (count s)) (defaultWriteString wtr s)
+    :else
+    (let [index (hop/old-index! (priority-cache! wtr) s)]
+      (if (== index -1)
+        (do
+          (write-byte! wtr codes/PUT_PRIORITY_CACHE)
+          (defaultWriteString wtr s))
+        (if (< index ranges/PRIORITY_CACHE_PACKED_END)
+          (write-byte! wtr (+ codes/PRIORITY_CACHE_PACKED_START index))
+          (do
+            (write-byte! wtr codes/GET_PRIORITY_CACHE)
+            (internalWriteInt wtr index)))))))
+
+(def ^:private array-map-class (class {}))
+(def ^:private hash-map-class (class (into {} (for [i (range 16)] [i i]))))
+(def ^:private vector-class (class []))
+(def ^:private hash-set-class (class #{}))
+(def ^:private bigint-class (class 18446744073709551615))
+
+(defn write-object!
+  "Direct non-protocol writeObject for FressianWriter."
+  [^FressianWriter wtr o]
+  (if (.-fast-defaults? wtr)
+    (cond
+      (keyword? o) (writeKeyword- wtr o)
+      (string? o) (defaultWriteString wtr o)
+      (int? o) (internalWriteInt wtr o)
+      (double? o) (write-double! wtr o)
+      (nil? o) (write-byte! wtr codes/NULL)
+      (boolean? o) (write-byte! wtr (if o codes/TRUE codes/FALSE))
+      (map? o) (if (record? o)
+                 (write-via-lookup! wtr nil o false)
+                 (writeMap wtr o))
+      (vector? o) (write-list! wtr o)
+      (uuid? o) (writeUUID wtr o)
+      (set? o) (writeSet wtr o)
+      (symbol? o) (write-named-code! wtr codes/SYM o)
+      (identical? (class o) java.util.Date) (writeInst wtr o)
+      (instance? Float o) (write-float! wtr o)
+      (integer? o) (write-bigint wtr o)
+      :else (write-via-lookup! wtr nil o false))
+    (if (.-fast-concrete? wtr)
+      (cond
+        (keyword? o) (writeKeyword- wtr o)
+        (string? o) (defaultWriteString wtr o)
+        (int? o) (internalWriteInt wtr o)
+        (double? o) (write-double! wtr o)
+        (nil? o) (write-byte! wtr codes/NULL)
+        (boolean? o) (write-byte! wtr (if o codes/TRUE codes/FALSE))
+        (uuid? o) (writeUUID wtr o)
+        (symbol? o) (write-named-code! wtr codes/SYM o)
+        :else
+        (let [c (class o)]
+          (cond
+            (or (identical? c array-map-class) (identical? c hash-map-class)) (writeMap wtr o)
+            (identical? c vector-class) (write-list! wtr o)
+            (identical? c hash-set-class) (writeSet wtr o)
+            (identical? c java.util.Date) (writeInst wtr o)
+            (identical? c bigint-class) (write-bigint wtr o)
+            (identical? c Float) (write-float! wtr o)
+            :else (write-via-lookup! wtr nil o false))))
+      (write-via-lookup! wtr nil o false)))
+  wtr)
+
+(defn write-object-cached!
+  [^FressianWriter wtr o cache?]
+  (if (not cache?)
+    (write-object! wtr o)
+    (if (and (or (.-fast-defaults? wtr) (.-fast-concrete? wtr)) (string? o))
+      (do (write-cached-string! wtr o) wtr)
+      (do (write-via-lookup! wtr nil o true) wtr))))
+
+(defn write-list! [^FressianWriter wtr lst]
+  (if (nil? lst)
+    (write-byte! wtr codes/NULL)
+    (let [length (count lst)]
+      (if (< length ranges/LIST_PACKED_LENGTH_END)
+        (write-byte! wtr (+ length codes/LIST_PACKED_LENGTH_START))
+        (do
+          (write-byte! wtr codes/LIST)
+          (internalWriteInt wtr length)))
+      (if (vector? lst)
+        (loop [i 0]
+          (when (< i length)
+            (write-object! wtr (nth lst i))
+            (recur (inc i))))
+        (doseq [item lst]
+          (write-object! wtr item)))))
+  wtr)
 
 (defn writeNumber [this n]
   (cond
@@ -608,49 +696,74 @@
 
 (defn writeUUID [wtr ^java.util.UUID u]
   (if-let [bos (.-fast-bos wtr)]
-    (buf/bos-write-3! bos codes/_UUID codes/BYTES 16)
-    (do
-      (write-byte! wtr codes/_UUID)
-      (write-byte! wtr codes/BYTES)
-      (write-byte! wtr 16)))
-  (write-int64! wtr (.getMostSignificantBits u))
-  (write-int64! wtr (.getLeastSignificantBits u)))
+    (buf/fastWriteUuid bos (.getMostSignificantBits u) (.getLeastSignificantBits u))
+    (let [raw (.-raw-out wtr)]
+      (rawOut/write-byte! raw codes/_UUID)
+      (rawOut/write-byte! raw codes/BYTES)
+      (rawOut/write-byte! raw 16)
+      (rawOut/write-int64! raw (.getMostSignificantBits u))
+      (rawOut/write-int64! raw (.getLeastSignificantBits u)))))
 
 (defn writeByteArray [wrt bytes]
   (writeBytes wrt bytes))
 
-(defn writeIntArray [wtr a]
-  (writeTag wtr "int[]" 2)
+(defn writeIntArray [^FressianWriter wtr ^ints a]
+  (write-byte! wtr codes/INT_ARRAY)
   (let [length (alength a)]
-    (writeInt wtr length)
-    (dotimes [i length] (writeInt wtr (aget a i)))))
+    (internalWriteInt wtr length)
+    (loop [i 0]
+      (when (< i length)
+        (internalWriteInt wtr (aget a i))
+        (recur (inc i))))))
 
-(defn writeFloatArray [wtr a]
-  (writeTag wtr "float[]" 2)
+(defn writeFloatArray [^FressianWriter wtr ^floats a]
+  (write-byte! wtr codes/FLOAT_ARRAY)
   (let [length (alength a)]
-    (writeInt wtr length)
-    (dotimes [i length] (writeFloat wtr (aget a i)))))
+    (internalWriteInt wtr length)
+    (let [raw (.-raw-out wtr)]
+      (loop [i 0]
+        (when (< i length)
+          (write-byte! wtr codes/FLOAT)
+          (rawOut/write-float! raw (aget a i))
+          (recur (inc i)))))))
 
-(defn writeDoubleArray [wtr a]
-  (writeTag wtr "double[]" 2)
+(defn writeDoubleArray [^FressianWriter wtr ^doubles a]
+  (write-byte! wtr codes/DOUBLE_ARRAY)
   (let [length (alength a)]
-    (writeInt wtr length)
-    (dotimes [i length] (writeDouble wtr (aget a i)))))
+    (internalWriteInt wtr length)
+    (if-let [bos (.-fast-bos wtr)]
+      (buf/fastWriteDoubleArray bos a)
+      (loop [i 0]
+        (when (< i length)
+          (write-double! wtr (aget a i))
+          (recur (inc i)))))))
 
-(defn writeBooleanArray [wtr a]
-  (writeTag wtr "boolean[]" 2)
-  (writeInt wtr (alength a))
-  (dotimes [i (alength a)] (writeBoolean wtr (aget a i))))
+(defn writeBooleanArray [^FressianWriter wtr ^booleans a]
+  (write-byte! wtr codes/BOOLEAN_ARRAY)
+  (let [length (alength a)]
+    (internalWriteInt wtr length)
+    (loop [i 0]
+      (when (< i length)
+        (write-byte! wtr (if (aget a i) codes/TRUE codes/FALSE))
+        (recur (inc i))))))
 
-(defn writeLongArray [wtr a]
-  (writeTag wtr "long[]" 2)
-  (writeInt wtr (alength a))
-  (dotimes [i (alength a)] (writeInt wtr (aget a i))))
+(defn writeLongArray [^FressianWriter wtr ^longs a]
+  (write-byte! wtr codes/LONG_ARRAY)
+  (let [length (alength a)]
+    (internalWriteInt wtr length)
+    (loop [i 0]
+      (when (< i length)
+        (internalWriteInt wtr (aget a i))
+        (recur (inc i))))))
 
-(defn writeObjectArray [wtr a]
-  (writeTag wtr "Object[]" 2)
-  (writeInt wtr (alength a))
-  (dotimes [i (alength a)] (writeObject wtr (aget a i))))
+(defn writeObjectArray [^FressianWriter wtr ^objects a]
+  (write-byte! wtr codes/OBJECT_ARRAY)
+  (let [length (alength a)]
+    (internalWriteInt wtr length)
+    (loop [i 0]
+      (when (< i length)
+        (write-object! wtr (aget a i))
+        (recur (inc i))))))
 
 (defn class-sym
   "Record types need a string so the name can survive munging. Is converted to
@@ -762,16 +875,6 @@
               (nth pair 1)
               (recur (inc i)))))))))
 
-(defn- type-key
-  "Handler-table lookup key for obj's type — the class itself, except for an
-  array type, which is looked up by class NAME (see the array-dispatch note
-  in this namespace's docstring)."
-  [obj]
-  (let [c (class obj)]
-    (if (and c (.isArray ^Class c))
-      (.getName ^Class c)
-      c)))
-
 (def ^:private default-concrete-handlers
   (hash-map
     array-map-class writeMap
@@ -793,16 +896,21 @@
     (fn [tag obj]
       (if (some? tag)
         (get base-map tag)
-        (let [k (type-key obj)
-              h (get @resolved-atom k)]
+        (let [c (class obj)
+              resolved @resolved-atom
+              h (get resolved c)]
           (if (some? h)
             (when-not (identical? h no-handler) h)
-            (if (record? obj)
-              record-fn
-              (let [found (inh-lookup obj)]
-                (when (< (count @resolved-atom) max-resolved-cache-size)
-                  (swap! resolved-atom assoc k (if (some? found) found no-handler)))
-                found))))))))
+            (let [k (if (and c (.isArray ^Class c)) (.getName ^Class c) c)
+                  h (if (identical? k c) nil (get resolved k))]
+              (if (some? h)
+                (when-not (identical? h no-handler) h)
+                (if (record? obj)
+                  record-fn
+                  (let [found (inh-lookup obj)]
+                    (when (< (count @resolved-atom) max-resolved-cache-size)
+                      (swap! resolved-atom assoc k (if (some? found) found no-handler)))
+                    found))))))))))
 
 (def ^:private fast-path-samples
   [:a "a" 1 18446744073709551615 1.5 (float 1.5) true
@@ -878,18 +986,19 @@
 (declare normalize-handlers valid-user-handlers?)
 
 (defn- get-write-bundle [raw-handlers]
-  (if (empty? raw-handlers)
-    (do
-      (when (some? raw-handlers)
-        (assert (valid-user-handlers? raw-handlers) "invalid write handler shape"))
-      default-write-bundle)
+  (if (nil? raw-handlers)
+    default-write-bundle
     (let [c @write-bundle-cache]
       (if (identical? raw-handlers (:last-k c))
         (:last-v c)
-        (or (lookup-bundle-entry (:entries c) raw-handlers)
-            (let [normalized (normalize-handlers raw-handlers)]
-              (assert (valid-user-handlers? normalized) "invalid write handler shape")
-              (cache-bundle! write-bundle-cache raw-handlers (make-write-bundle normalized false))))))))
+        (if (empty? raw-handlers)
+          (do
+            (assert (valid-user-handlers? raw-handlers) "invalid write handler shape")
+            default-write-bundle)
+          (or (lookup-bundle-entry (:entries c) raw-handlers)
+              (let [normalized (normalize-handlers raw-handlers)]
+                (assert (valid-user-handlers? normalized) "invalid write handler shape")
+                (cache-bundle! write-bundle-cache raw-handlers (make-write-bundle normalized false)))))))))
 
 (defn build-handler-lookup
   [user-handlers rec->tag]
@@ -946,15 +1055,16 @@
                                     (:inh-lookup bundle)
                                     (:custom-record-writer bundle)
                                     record->name))
-        raw-out (rawOut/raw-output out {:offset (or offset 0) :checksum? checksum?})
-        fast-bos (when (and (not checksum?)
-                            (instance? fress.impl.raw_output.RawOutput raw-out)
-                            (.-bos? ^fress.impl.raw_output.RawOutput raw-out))
-                   (.-out ^fress.impl.raw_output.RawOutput raw-out))]
-    (FressianWriter. out raw-out fast-bos
-                     (boolean (:fast-defaults? bundle))
-                     (boolean (:fast-concrete? bundle))
-                     nil nil lookup-fn)))
+        fast-defs? (boolean (:fast-defaults? bundle))
+        fast-conc? (boolean (:fast-concrete? bundle))]
+    (if (and (not checksum?) (instance? fress.impl.buffer.BytesOutputStream out))
+      (FressianWriter. (rawOut/->RawOutput out nil true) out fast-defs? fast-conc? nil nil nil -1 nil lookup-fn)
+      (let [raw-out (rawOut/raw-output* out (or offset 0) checksum?)
+            fast-bos (when (and (not checksum?)
+                                (instance? fress.impl.raw_output.RawOutput raw-out)
+                                (.-bos? ^fress.impl.raw_output.RawOutput raw-out))
+                       (.-out ^fress.impl.raw_output.RawOutput raw-out))]
+        (FressianWriter. raw-out fast-bos fast-defs? fast-conc? nil nil nil -1 nil lookup-fn)))))
 
 (defn writer
   "Create a writer that combines userHandlers with the normal type handlers
