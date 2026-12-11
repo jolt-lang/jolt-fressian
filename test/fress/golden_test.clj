@@ -65,6 +65,20 @@
         (is (arr-eq? (byte-array (cons -7 expected))
                      (buf/toByteArray bos)))))))
 
+(deftest fast-write-tag-int-widths-test
+  (doseq [[write width] [[buf/fastWriteTagI16 2] [buf/fastWriteTagI24 3]
+                         [buf/fastWriteTagI40 5] [buf/fastWriteTagI48 6]]
+          :let [max-u (dec (bit-shift-left 1 (* 8 width)))
+                sign (bit-shift-left 1 (dec (* 8 width)))]
+          [u expected] [[0 (repeat width 0)]
+                       [max-u (repeat width -1)]
+                       [sign (cons -128 (repeat (dec width) 0))]]]
+    (testing (str "width=" width " u=" u)
+      (let [bos (buf/byte-stream)]
+        (write bos -7 u)
+        (is (arr-eq? (byte-array (cons -7 expected))
+                     (buf/toByteArray bos)))))))
+
 (deftest collection-roundtrip-test
   (doseq [v [:foo :ns/foo 'bar \a
              [1 2 3] (list 1 2 3) #{1 2 3} {:a 1 :b 2}
