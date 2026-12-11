@@ -4,22 +4,13 @@
   Differences from upstream, beyond the mechanical JS-typed-array -> jolt
   byte-array translation already established in fress.impl.*:
 
-  - writeNumber always writes a non-integer number as DOUBLE, full stop —
-    neither upstream's approach nor the originally-intended jolt approach
-    survived contact with jolt as it exists today. Upstream guesses
-    float-vs-double from the VALUE's magnitude (`(<= f32_MIN_VALUE n
-    f32_MAX_VALUE)`), which is lossy (a double like 1.1 that happens to
-    fall inside float32's range gets written as a FLOAT, losing precision).
-    The plan here was to do better using jolt's `float?`, which correctly
-    reports true for a value made via `(float x)` — except it turns out
-    `float?` (and `double?`) report true for EVERY floating-point number
-    under jolt regardless of how it was made, so there is currently no way
-    at all, from portable Clojure code, to tell 1.5 and (float 1.5) apart.
-    Given that, always-DOUBLE is the only non-lossy choice available:
-    writeFloat is still exposed and used correctly for jolt-fressian's own
-    internal float-array element writes (writeFloatArray), just never
-    reached through generic writeNumber dispatch. Revisit if jolt ever
-    grows a real, distinguishable float type.
+  - Float vs Double dispatch checks `java.lang.Float` explicitly rather than
+    upstream's magnitude guess (`(<= f32_MIN_VALUE n f32_MAX_VALUE)`), which
+    would lossily narrow doubles like 1.1 to FLOAT. On jolt (like JVM
+    Clojure), `float?` is true for both `Float` and `Double`, whereas
+    `java.lang.Float` is distinct (`(instance? Float (float 1.5))` is true
+    and `(double? (float 1.5))` is false), so `Float` values write as FLOAT
+    (0xF9) and `Double` values write as DOUBLE (0xFA/0xFB/0xFC).
 
   - writeBigInt64/writeBigInt64Array (upstream's 'BigInt that still happens
     to fit in a packed int' dispatch branch) don't exist here at all: a jolt
@@ -169,6 +160,10 @@
     :else (do
             (write-byte! wtr codes/DOUBLE)
             (write-int64! wtr (Double/doubleToRawLongBits (double d))))))
+
+(defn- write-float! [wtr f]
+  (write-byte! wtr codes/FLOAT)
+  (write-int32! wtr (Float/floatToRawIntBits (float f))))
 
 (defn- priority-cache! [wtr]
   (or (.-priorityCache wtr)
@@ -344,7 +339,7 @@
       (keyword? o) (write-named-code! wtr codes/KEY o)
       (string? o) (defaultWriteString wtr o)
       (int? o) (internalWriteInt wtr o)
-      (or (double? o) (float? o)) (write-double! wtr o)
+      (double? o) (write-double! wtr o)
       (nil? o) (write-byte! wtr codes/NULL)
       (boolean? o) (write-byte! wtr (if o codes/TRUE codes/FALSE))
       (map? o) (if (record? o)
@@ -356,6 +351,7 @@
       (set? o) (writeSet wtr o)
       (symbol? o) (write-named-code! wtr codes/SYM o)
       (integer? o) (write-bigint wtr o)
+      (instance? Float o) (write-float! wtr o)
       :else (write-via-lookup! wtr nil o false))
     (if (.-fast-concrete? wtr)
       (cond
@@ -375,6 +371,7 @@
             (identical? c hash-set-class) (writeSet wtr o)
             (identical? c java.util.Date) (writeInst wtr o)
             (identical? c bigint-class) (write-bigint wtr o)
+            (identical? c Float) (write-float! wtr o)
             :else (write-via-lookup! wtr nil o false))))
       (write-via-lookup! wtr nil o false)))
   wtr)
@@ -428,8 +425,7 @@
     this)
 
   (writeFloat [this f]
-    (write-byte! this codes/FLOAT)
-    (rawOut/write-float! raw-out f)
+    (write-float! this f)
     this)
 
   (writeDouble [this d]
@@ -531,7 +527,10 @@
     this))
 
 (defn writeNumber [this n]
-  (if (integer? n) (internalWriteInt this n) (write-double! this n))
+  (cond
+    (integer? n) (internalWriteInt this n)
+    (instance? Float n) (write-float! this n)
+    :else (write-double! this n))
   this)
 
 (defn fullname [kw]
@@ -703,6 +702,7 @@
     [Long writeNumber
      clojure.lang.BigInt write-bigint
      Double writeNumber
+     Float writeFloat
      String writeString
      Boolean writeBoolean
      Character writeChar
