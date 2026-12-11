@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - The writer's fast path for built-in types applies only to exact concrete classes when user `:handlers` include a class key. The broader predicate branch had shadowed handlers for `PersistentTreeMap`, `PersistentTreeSet`, `MapEntry`, `SubVector`, `Date` subclasses and custom `deftype` collections.
+- `java.lang.Float` values are written consistently as Fressian `FLOAT` (`0xF9`, matching JVM Fressian) across every handler configuration instead of writing `DOUBLE` without class handlers and throwing when a class-keyed handler is present; `fress.impl.raw-input/read-float!` now preserves `java.lang.Float` on read-back when checksum validation is enabled.
 
 ## [0.1.1] - 2026-12-01
 

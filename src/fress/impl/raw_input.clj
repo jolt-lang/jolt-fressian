@@ -48,7 +48,7 @@
   (Double/longBitsToDouble bits))
 
 (defn- bits->float
-  ^double [bits]
+  [bits]
   (Float/intBitsToFloat (unchecked-int bits)))
 
 (defn- read-unsigned-msb-proto
