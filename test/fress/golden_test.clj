@@ -53,6 +53,18 @@
     (testing (str "len " (count v))
       (is (= v (roundtrip v))))))
 
+(deftest fast-write-tag-i32-negative-test
+  (doseq [[i expected] [[-1082130432 [-65 -128 0 0]]   ; (float -1.0) raw bits
+                       [-8388608   [-1 -128 0 0]]     ; Float/NEGATIVE_INFINITY
+                       [-2147483648 [-128 0 0 0]]     ; (float -0.0)
+                       [-1          [-1 -1 -1 -1]]
+                       [1065353216 [63 -128 0 0]]]]   ; (float 1.0)
+    (testing (str "i=" i)
+      (let [bos (buf/byte-stream)]
+        (buf/fastWriteTagI32 bos -7 i)
+        (is (arr-eq? (byte-array (cons -7 expected))
+                     (buf/toByteArray bos)))))))
+
 (deftest collection-roundtrip-test
   (doseq [v [:foo :ns/foo 'bar \a
              [1 2 3] (list 1 2 3) #{1 2 3} {:a 1 :b 2}
@@ -223,6 +235,84 @@
       (let [arr (long-array value)]
         (is (arr-eq? (byte-array bytes) (write-bytes arr)))
         (is (arr-eq? arr (roundtrip arr)))))))
+
+(def float-samples
+  [{:form "(float 0.0)"             :bytes [-7 0 0 0 0]         :value (float 0.0)}
+   {:form "(float -0.0)"            :bytes [-7 -128 0 0 0]      :value (float -0.0)}
+   {:form "(float 1.0)"             :bytes [-7 63 -128 0 0]     :value (float 1.0)}
+   {:form "(float -1.0)"            :bytes [-7 -65 -128 0 0]    :value (float -1.0)}
+   {:form "(float 1.5)"             :bytes [-7 63 -64 0 0]      :value (float 1.5)}
+   {:form "Float/MAX_VALUE"         :bytes [-7 127 127 -1 -1]   :value Float/MAX_VALUE}
+   {:form "Float/MIN_VALUE"         :bytes [-7 0 0 0 1]         :value Float/MIN_VALUE}
+   {:form "Float/POSITIVE_INFINITY" :bytes [-7 127 -128 0 0]    :value Float/POSITIVE_INFINITY}
+   {:form "Float/NEGATIVE_INFINITY" :bytes [-7 -1 -128 0 0]     :value Float/NEGATIVE_INFINITY}
+   {:form "Float/NaN"               :bytes [-7 127 -64 0 0]     :value Float/NaN}])
+
+(deftest float-golden-and-handler-consistency-test
+  (let [string-only {"custom" (fn [_wtr _v] nil)}
+        unrelated-class {java.net.URI {"u" (fn [wtr u]
+                                             (api/write-tag wtr "u" 1)
+                                             (api/write-object wtr (str u)))}}
+        override-fast {String {"up" (fn [wtr s]
+                                      (api/write-tag wtr "up" 1)
+                                      (w/writeString wtr s))}}]
+    (doseq [{:keys [form bytes value]} float-samples]
+      (let [expected (byte-array bytes)]
+        (testing form
+          (is (arr-eq? expected (api/write value)))
+          (is (arr-eq? expected (api/write value :handlers {})))
+          (is (arr-eq? expected (api/write value :handlers string-only)))
+          (is (arr-eq? expected (api/write value :handlers unrelated-class)))
+          (is (arr-eq? expected (api/write value :handlers override-fast)))
+          (is (arr-eq? expected (write-bytes value)))
+          (doseq [got [(api/read expected)
+                       (api/read expected :checksum? true)
+                       (roundtrip value)]]
+            (is (= java.lang.Float (class got)))
+            (if (Float/isNaN value)
+              (is (Float/isNaN got))
+              (is (= (Float/floatToRawIntBits value)
+                     (Float/floatToRawIntBits got))))))))
+    (testing "doubles still write as DOUBLE in every handler configuration"
+      (doseq [[label d bytes] [["0.0" 0.0 [-5]]
+                               ["1.0" 1.0 [-4]]
+                               ["1.5" 1.5 [-6 63 -8 0 0 0 0 0 0]]]]
+        (let [expected (byte-array bytes)]
+          (testing label
+            (is (arr-eq? expected (api/write d)))
+            (is (arr-eq? expected (api/write d :handlers {})))
+            (is (arr-eq? expected (api/write d :handlers string-only)))
+            (is (arr-eq? expected (api/write d :handlers unrelated-class)))
+            (is (arr-eq? expected (api/write d :handlers override-fast)))
+            (is (= java.lang.Double (class (api/read expected))))))))
+    (testing "custom Float handler is not shadowed and leaves Double untouched"
+      (let [wh {Float {"f32" (fn [wtr f]
+                               (api/write-tag wtr "f32" 1)
+                               (w/writeFloat wtr f))}}
+            rh {"f32" (fn [rdr _ _] [:custom-float (api/read-object rdr)])}]
+        (is (= [:custom-float (float 1.5)]
+               (api/read (api/write (float 1.5) :handlers wh) :handlers rh)))
+        (is (arr-eq? (byte-array [-6 63 -8 0 0 0 0 0 0])
+                     (api/write 1.5 :handlers wh)))))
+    (testing "cached Float write and footer checksum"
+      (let [out (api/byte-stream)
+            wtr (api/create-writer out)]
+        (api/write-object wtr (float 1.5) true)
+        (api/write-object wtr (float 1.5) true)
+        (api/write-footer wtr)
+        (let [rdr (api/create-reader @out :checksum? true)]
+          (is (= (float 1.5) (api/read-object rdr)))
+          (is (= (float 1.5) (api/read-object rdr)))
+          (r/validateFooter rdr))))
+    (testing "writeNumber dispatches Float vs Double"
+      (let [out (buf/byte-stream)
+            wtr (w/writer out)]
+        (w/writeNumber wtr (float 1.5))
+        (is (arr-eq? (byte-array [-7 63 -64 0 0]) (buf/toByteArray out))))
+      (let [out (buf/byte-stream)
+            wtr (w/writer out)]
+        (w/writeNumber wtr 1.5)
+        (is (arr-eq? (byte-array [-6 63 -8 0 0 0 0 0 0]) (buf/toByteArray out)))))))
 
 (deftest ieee754-edge-cases-test
   (doseq [d [-1.0 -123.456 Double/MAX_VALUE Double/MIN_VALUE

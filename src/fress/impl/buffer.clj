@@ -494,7 +494,7 @@
           needed (+ pos 5)
           ^bytes a (if (> needed cap) (bos-grow! this arr pos needed) arr)]
       (aset a pos (if (< tag 128) tag (- tag 256)))
-      (write-u32-at! a (+ pos 1) u)
+      (write-u32-at! a (+ pos 1) (bit-and u 0xFFFFFFFF))
       (set! bytesWritten needed)))
 
   (fastWriteTagI40 [this tag u]

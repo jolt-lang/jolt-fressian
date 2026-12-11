@@ -34,7 +34,8 @@ don't exist under jolt).
 | `nil`, `true`/`false`                       | null / boolean            |
 | any integer up to 64 bits                   | packed int (1–8 bytes)    |
 | a `clojure.lang.BigInt` beyond 64 bits       | `bigint`                  |
-| any non-integer number                      | `double`                  |
+| `java.lang.Float`                           | `float`                   |
+| `java.lang.Double`                          | `double`                  |
 | `string`                                    | packed/chunked `string`   |
 | `byte-array`                                | packed/chunked `bytes`    |
 | `int-array`/`long-array`/`float-array`/`double-array`/`boolean-array`/`object-array` | typed arrays |
@@ -67,12 +68,9 @@ step every Clojure caller would otherwise have to make.
 Known jolt limitations this port works around or can't close (documented
 in-code where they bite): a small bigint (`(bigint 0)`) loses its `BigInt`
 type tag under jolt, so it can't be told apart from a plain `long` and is
-written as a packed int rather than a `bigint`; `float?`/`double?` both
-report `true` for every floating-point value, so there is currently no
-portable way to write an explicit `float` through generic dispatch (it's
-always written as `double`); a `defrecord` type referenced by its bare name
-doesn't `=` the `Class` of an actual instance of it, so a `:record->name`
-map's keys need `(class (ctor ...))`, not the bare type name.
+written as a packed int rather than a `bigint`; a `defrecord` type referenced
+by its bare name doesn't `=` the `Class` of an actual instance of it, so a
+`:record->name` map's keys need `(class (ctor ...))`, not the bare type name.
 
 ## Test
 
@@ -97,6 +95,24 @@ real `clojure.data.fressian` reader, and the reverse — the actual
 conformance oracle for wire compatibility, which round-tripping within jolt
 alone can't prove. Needs `clojure` and `java` on `PATH`; skips cleanly if
 either is missing.
+
+## Releasing
+
+`CHANGELOG.md` lists changes under `## [Unreleased]` as they merge. To cut a
+release:
+
+1. In a PR, move those entries under a new `## [X.Y.Z] - YYYY-MM-DD` heading,
+   leave `## [Unreleased]` empty above it, and merge.
+2. Tag the merge commit on main and push the tag:
+   `git tag -a vX.Y.Z -m vX.Y.Z <sha> && git push origin vX.Y.Z`.
+
+The tag runs `.github/workflows/release.yml`: the checks run against the
+tagged commit, the tag is checked to be on main, and a GitHub release is
+published with that version's changelog section as its notes. The
+[cascade](https://github.com/jolt-lang/ci-builds) also tags this repo when it
+moves a jolt-lang pin; a tag with no changelog section gets GitHub's generated
+notes instead. A tag that fails makes no release. Fix forward and tag the next
+version.
 
 ## License
 
