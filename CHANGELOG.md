@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Floats and doubles are converted with `Double/doubleToRawLongBits` and the related bit ops instead of writing to and reading from native memory through `jolt.ffi`.
 - Raw byte I/O, buffers and Adler-32 avoid per-byte protocol dispatch, and strings are decoded from the backing array without a copy.
 - `:jolt/min-version` in `deps.edn` is 0.8.27, the oldest jolt release verified against the suite.
+- User `:handlers` keyed on `Number` or `Object` no longer intercept `java.lang.Float`: `Float` now resolves to the built-in `FLOAT` writer by exact class, matching `Double`, `Long`, and JVM Fressian. Register a handler keyed on `Float` to override it.
 
 ### Fixed
 
