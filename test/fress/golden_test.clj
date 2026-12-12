@@ -328,6 +328,44 @@
         (w/writeNumber wtr 1.5)
         (is (arr-eq? (byte-array [-6 63 -8 0 0 0 0 0 0]) (buf/toByteArray out)))))))
 
+(deftest float-supertype-handler-precedence-test
+  (let [float-1-5-bytes (byte-array [-7 63 -64 0 0])
+        double-1-5-bytes (byte-array [-6 63 -8 0 0 0 0 0 0])
+        num-handler {"num" (fn [wtr n]
+                             (api/write-tag wtr "num" 1)
+                             (api/write-object wtr (str n)))}
+        obj-handler {"any" (fn [wtr o]
+                             (api/write-tag wtr "any" 1)
+                             (api/write-object wtr (str (class o))))}
+        flt-handler {"flt" (fn [wtr f]
+                             (api/write-tag wtr "flt" 1)
+                             (w/writeFloat wtr f))}
+        flt-rh {"flt" (fn [rdr _ _] [:custom-float (api/read-object rdr)])}]
+    (testing "Number handler does not intercept Float, Double, or Long"
+      (let [wh {Number num-handler}]
+        (is (arr-eq? float-1-5-bytes (api/write (float 1.5) :handlers wh)))
+        (is (arr-eq? double-1-5-bytes (api/write 1.5 :handlers wh)))
+        (is (arr-eq? (byte-array [42]) (api/write 42 :handlers wh)))
+        ;; Sanity check: the Number handler still runs for Numbers without a
+        ;; built-in exact-class entry.
+        (let [ratio-tagged (api/read (api/write 1/2 :handlers wh))]
+          (is (= "num" (:tag ratio-tagged)))
+          (is (= ["1/2"] (vec (:value ratio-tagged)))))))
+    (testing "Object handler does not intercept Float or Double"
+      (let [wh {Object obj-handler}]
+        (is (arr-eq? float-1-5-bytes (api/write (float 1.5) :handlers wh)))
+        (is (arr-eq? double-1-5-bytes (api/write 1.5 :handlers wh)))
+        ;; Sanity check: the Object handler still runs for plain Objects.
+        (let [obj-tagged (api/read (api/write (Object.) :handlers wh))]
+          (is (= "any" (:tag obj-tagged))))))
+    (testing "Float-keyed handler overrides built-in FLOAT even alongside Number/Object handlers"
+      (doseq [wh [{Float flt-handler}
+                  {Number num-handler Float flt-handler}
+                  {Object obj-handler Float flt-handler}]]
+        (is (= [:custom-float (float 1.5)]
+               (api/read (api/write (float 1.5) :handlers wh) :handlers flt-rh)))
+        (is (arr-eq? double-1-5-bytes (api/write 1.5 :handlers wh)))))))
+
 (deftest ieee754-edge-cases-test
   (doseq [d [-1.0 -123.456 Double/MAX_VALUE Double/MIN_VALUE
              Double/POSITIVE_INFINITY Double/NEGATIVE_INFINITY]]
